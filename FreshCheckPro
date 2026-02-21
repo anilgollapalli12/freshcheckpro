@@ -1,0 +1,495 @@
+import React, { useState, useRef, useEffect } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getFirestore, collection, addDoc, onSnapshot, 
+  doc, deleteDoc, query, orderBy, limit 
+} from 'firebase/firestore';
+import { 
+  getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged 
+} from 'firebase/auth';
+import { 
+  Camera, Upload, RefreshCcw, CheckCircle, AlertTriangle, 
+  XCircle, Info, ChevronRight, Apple, History, Plus, 
+  Trash2, Calendar, LayoutDashboard, User as UserIcon,
+  ChefHat, ShieldCheck, Thermometer
+} from 'lucide-react';
+
+// --- Firebase Configuration ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'food-freshness-classifier';
+
+const FoodFreshnessApp = () => {
+  // Global App State
+  const [user, setUser] = useState(null);
+  const [view, setView] = useState('dashboard'); // dashboard, scanner, results
+  const [inventory, setInventory] = useState([]);
+  const [isInitializing, setIsInitializing] = useState(true);
+
+  // Scanner & Analysis State
+  const [image, setImage] = useState(null);
+  const [base64Image, setBase64Image] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState(null);
+  const [mode, setMode] = useState('upload'); // upload or camera
+
+  const videoRef = useRef(null);
+  const canvasRef = useRef(null);
+  const apiKey = ""; // Provided by environment
+
+  // --- Rule 3: Auth Before Queries ---
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (err) {
+        console.error("Authentication failed:", err);
+      } finally {
+        setIsInitializing(false);
+      }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, (u) => setUser(u));
+    return () => unsubscribe();
+  }, []);
+
+  // --- Rule 1 & 2: Firestore Data Fetching ---
+  useEffect(() => {
+    if (!user) return;
+
+    // Strict path: /artifacts/{appId}/users/{userId}/{collectionName}
+    const q = collection(db, 'artifacts', appId, 'users', user.uid, 'inventory');
+    
+    // We fetch all and sort in memory as per Rule 2 (No complex queries)
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      const items = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      const sortedItems = items.sort((a, b) => b.timestamp - a.timestamp);
+      setInventory(sortedItems);
+    }, (err) => {
+      console.error("Firestore Listener Error:", err);
+    });
+
+    return () => unsubscribe();
+  }, [user]);
+
+  // --- Gemini API Analysis Logic ---
+  const analyzeFreshness = async () => {
+    if (!base64Image) return;
+
+    setLoading(true);
+    setError(null);
+
+    const prompt = `Perform a professional food quality assessment on this image. 
+    Analyze signs of oxidation, mold, bacterial growth, and mechanical damage.
+    Return JSON format:
+    {
+      "foodType": "String",
+      "freshnessScore": Number(1-10),
+      "qualityClass": "Excellent|Good|Fair|Poor|Spoiled",
+      "observations": ["Detail 1", "Detail 2"],
+      "estimatedShelfLifeDays": Number,
+      "storageAdvice": "Specific instructions",
+      "safetyWarning": "String or null",
+      "cookingRecommendation": "e.g. Best for smoothies, or Discard"
+    }`;
+
+    const MODEL_NAME = "gemini-2.5-flash-preview-09-2025";
+    const API_URL = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL_NAME}:generateContent?key=${apiKey}`;
+
+    const payload = {
+      contents: [{
+        parts: [
+          { text: prompt },
+          { inlineData: { mimeType: "image/png", data: base64Image } }
+        ]
+      }],
+      generationConfig: { responseMimeType: "application/json" }
+    };
+
+    const callApi = async (retries = 0) => {
+      try {
+        const response = await fetch(API_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+
+        if (!response.ok) throw new Error(`API Error ${response.status}`);
+        
+        const data = await response.json();
+        const content = JSON.parse(data.candidates[0].content.parts[0].text);
+        
+        // Save to Database
+        if (user) {
+          await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'inventory'), {
+            ...content,
+            imageUrl: image,
+            timestamp: Date.now(),
+            expiryDate: Date.now() + (content.estimatedShelfLifeDays * 24 * 60 * 60 * 1000)
+          });
+        }
+
+        setResult(content);
+        setView('results');
+      } catch (err) {
+        if (retries < 5) {
+          const delay = Math.pow(2, retries) * 1000;
+          setTimeout(() => callApi(retries + 1), delay);
+        } else {
+          setError("Analysis failed after multiple attempts. Please try again.");
+          setLoading(false);
+        }
+      } finally {
+        if (retries === 0) setLoading(false);
+      }
+    };
+
+    callApi();
+  };
+
+  // --- UI Helpers ---
+  const deleteItem = async (id) => {
+    if (!user) return;
+    try {
+      await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'inventory', id));
+    } catch (err) {
+      console.error("Delete failed:", err);
+    }
+  };
+
+  const getScoreStyles = (score) => {
+    if (score >= 8) return { color: 'text-emerald-600', bg: 'bg-emerald-50', border: 'border-emerald-200', fill: 'bg-emerald-500' };
+    if (score >= 5) return { color: 'text-amber-600', bg: 'bg-amber-50', border: 'border-amber-200', fill: 'bg-amber-500' };
+    return { color: 'text-rose-600', bg: 'bg-rose-50', border: 'border-rose-200', fill: 'bg-rose-500' };
+  };
+
+  // --- Scanner Components ---
+  const startCamera = async () => {
+    setMode('camera');
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+      if (videoRef.current) videoRef.current.srcObject = stream;
+    } catch (err) {
+      setError("Unable to access camera. Please upload a photo instead.");
+      setMode('upload');
+    }
+  };
+
+  const capturePhoto = () => {
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    if (video && canvas) {
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      canvas.getContext('2d').drawImage(video, 0, 0);
+      const dataUrl = canvas.toDataURL('image/png');
+      setImage(dataUrl);
+      setBase64Image(dataUrl.split(',')[1]);
+      const stream = video.srcObject;
+      stream.getTracks().forEach(t => t.stop());
+      setMode('upload');
+    }
+  };
+
+  if (isInitializing) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center">
+        <div className="w-12 h-12 border-4 border-emerald-600 border-t-transparent rounded-full animate-spin" />
+        <p className="mt-4 text-slate-500 font-medium">Initializing FreshCheck Pro...</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900 font-sans pb-28">
+      {/* Header */}
+      <header className="bg-white/80 backdrop-blur-md border-b border-slate-200 sticky top-0 z-30 p-4">
+        <div className="max-w-xl mx-auto flex justify-between items-center">
+          <div className="flex items-center gap-2">
+            <div className="bg-emerald-600 p-2 rounded-xl shadow-lg shadow-emerald-200">
+              <Apple className="text-white w-5 h-5" />
+            </div>
+            <h1 className="font-black text-xl tracking-tight text-slate-800">FreshCheck <span className="text-emerald-600">PRO</span></h1>
+          </div>
+          <div className="flex items-center gap-2 px-3 py-1.5 bg-slate-100 rounded-full border border-slate-200">
+            <UserIcon className="w-3.5 h-3.5 text-slate-400" />
+            <span className="text-[10px] font-mono font-bold text-slate-500">{user?.uid.substring(0, 8)}</span>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-xl mx-auto px-4 pt-6">
+        {/* VIEW: DASHBOARD */}
+        {view === 'dashboard' && (
+          <div className="space-y-6 animate-in fade-in duration-500">
+            <div className="flex justify-between items-center">
+              <h2 className="text-lg font-black text-slate-700 flex items-center gap-2">
+                <LayoutDashboard className="w-5 h-5 text-emerald-600" /> My Active Inventory
+              </h2>
+              <span className="text-xs font-bold text-slate-400 uppercase tracking-widest">{inventory.length} Items</span>
+            </div>
+
+            {inventory.length === 0 ? (
+              <div className="text-center py-16 bg-white rounded-3xl border-2 border-dashed border-slate-200">
+                <div className="w-16 h-16 bg-slate-50 rounded-full flex items-center justify-center mx-auto mb-4">
+                  <Apple className="w-8 h-8 text-slate-300" />
+                </div>
+                <h3 className="font-bold text-slate-800">No Food Tracked</h3>
+                <p className="text-sm text-slate-400 mt-1 max-w-[200px] mx-auto">Scan your groceries to monitor freshness and reduce waste.</p>
+                <button 
+                  onClick={() => setView('scanner')}
+                  className="mt-6 px-6 py-2.5 bg-emerald-600 text-white rounded-full font-bold text-sm shadow-lg shadow-emerald-100 hover:scale-105 transition-transform"
+                >
+                  Start First Scan
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-4">
+                {inventory.map(item => {
+                  const daysLeft = Math.ceil((item.expiryDate - Date.now()) / (1000 * 60 * 60 * 24));
+                  const styles = getScoreStyles(item.freshnessScore);
+                  return (
+                    <div key={item.id} className="bg-white p-4 rounded-2xl border border-slate-100 shadow-sm flex items-center gap-4 group hover:shadow-md transition-shadow">
+                      <div className="w-16 h-16 rounded-xl overflow-hidden bg-slate-100 shrink-0 border border-slate-100">
+                        <img src={item.imageUrl} className="w-full h-full object-cover" alt="" />
+                      </div>
+                      <div className="flex-1 min-w-0">
+                        <h3 className="font-bold text-slate-800 truncate">{item.foodType}</h3>
+                        <div className="flex items-center gap-2 mt-1">
+                          <span className={`text-[10px] px-2 py-0.5 rounded-full text-white font-black ${styles.fill}`}>
+                            {item.freshnessScore}/10
+                          </span>
+                          <span className={`text-xs font-bold flex items-center gap-1 ${daysLeft <= 1 ? 'text-rose-500' : 'text-slate-500'}`}>
+                            <Calendar className="w-3 h-3" /> {daysLeft <= 0 ? 'Expired' : `${daysLeft}d left`}
+                          </span>
+                        </div>
+                      </div>
+                      <button 
+                        onClick={() => deleteItem(item.id)}
+                        className="p-2.5 text-slate-300 hover:text-rose-500 hover:bg-rose-50 rounded-xl transition-all"
+                      >
+                        <Trash2 className="w-5 h-5" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* VIEW: SCANNER */}
+        {view === 'scanner' && (
+          <div className="space-y-4 animate-in slide-in-from-bottom-8 duration-500">
+            <div className="bg-white rounded-[2rem] shadow-2xl overflow-hidden border border-slate-200">
+              {mode === 'camera' ? (
+                <div className="relative aspect-[4/5] bg-black">
+                  <video ref={videoRef} autoPlay playsInline className="w-full h-full object-cover" />
+                  <div className="absolute inset-x-0 bottom-10 flex justify-center items-center gap-8">
+                    <button onClick={() => {
+                        if (videoRef.current?.srcObject) {
+                          videoRef.current.srcObject.getTracks().forEach(t => t.stop());
+                        }
+                        setMode('upload');
+                    }} className="p-3 bg-black/40 text-white rounded-full backdrop-blur-md">
+                      <XCircle className="w-6 h-6" />
+                    </button>
+                    <button onClick={capturePhoto} className="w-20 h-20 rounded-full border-8 border-white/20 flex items-center justify-center hover:scale-105 active:scale-95 transition-all">
+                      <div className="w-14 h-14 bg-white rounded-full shadow-xl" />
+                    </button>
+                    <div className="w-12 h-12" /> {/* Spacer */}
+                  </div>
+                </div>
+              ) : (
+                <div className="p-8">
+                  {!image ? (
+                    <div className="space-y-6">
+                      <div className="text-center mb-4">
+                        <h2 className="text-2xl font-black text-slate-800">New Analysis</h2>
+                        <p className="text-slate-400 text-sm">Capture or upload food for inspection</p>
+                      </div>
+                      <button 
+                        onClick={startCamera} 
+                        className="w-full py-16 border-2 border-dashed border-slate-200 rounded-[2rem] flex flex-col items-center gap-4 hover:border-emerald-500 hover:bg-emerald-50 transition-all group"
+                      >
+                        <div className="w-16 h-16 bg-slate-50 rounded-full flex items-center justify-center group-hover:bg-emerald-100 transition-colors">
+                          <Camera className="w-8 h-8 text-slate-400 group-hover:text-emerald-600" />
+                        </div>
+                        <span className="font-black text-slate-500 group-hover:text-emerald-700">Open Camera</span>
+                      </button>
+                      <label className="w-full py-5 bg-slate-100 rounded-2xl flex items-center justify-center gap-3 cursor-pointer hover:bg-slate-200 transition-all">
+                        <Upload className="w-5 h-5 text-slate-600" />
+                        <span className="font-bold text-slate-700">Choose from Gallery</span>
+                        <input type="file" className="hidden" accept="image/*" onChange={(e) => {
+                          const file = e.target.files[0];
+                          if (file) {
+                            const r = new FileReader();
+                            r.onloadend = () => { setImage(r.result); setBase64Image(r.result.split(',')[1]); };
+                            r.readAsDataURL(file);
+                          }
+                        }} />
+                      </label>
+                    </div>
+                  ) : (
+                    <div className="space-y-6">
+                      <div className="relative aspect-square rounded-3xl overflow-hidden border border-slate-200 shadow-inner group">
+                        <img src={image} className="w-full h-full object-cover" alt="Scan preview" />
+                        <button 
+                          onClick={() => { setImage(null); setBase64Image(null); }} 
+                          className="absolute top-4 right-4 p-2 bg-black/60 text-white rounded-full hover:bg-black/80 transition-colors"
+                        >
+                          <RefreshCcw className="w-5 h-5" />
+                        </button>
+                      </div>
+                      <button 
+                        onClick={analyzeFreshness}
+                        disabled={loading}
+                        className="w-full py-5 bg-emerald-600 text-white rounded-2xl font-black text-lg shadow-xl shadow-emerald-200 flex items-center justify-center gap-3 disabled:bg-slate-300 disabled:shadow-none transition-all active:scale-95"
+                      >
+                        {loading ? (
+                          <>
+                            <RefreshCcw className="w-6 h-6 animate-spin" />
+                            <span>AI ANALYZING...</span>
+                          </>
+                        ) : (
+                          <>
+                            <ShieldCheck className="w-6 h-6" />
+                            <span>START INSPECTION</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+            <p className="text-center text-[10px] text-slate-400 font-bold uppercase tracking-widest px-8 leading-relaxed">
+              Powered by Gemini Vision Engine for sub-pixel quality detection
+            </p>
+          </div>
+        )}
+
+        {/* VIEW: RESULTS */}
+        {view === 'results' && result && (
+          <div className="space-y-6 animate-in zoom-in-95 duration-500">
+             <div className="bg-white rounded-[2.5rem] p-8 shadow-2xl border border-slate-200 text-center relative overflow-hidden">
+                <div className={`absolute top-0 inset-x-0 h-2 ${getScoreStyles(result.freshnessScore).fill}`} />
+                
+                <div className={`w-28 h-28 mx-auto rounded-full flex flex-col items-center justify-center text-white mb-6 shadow-xl ${getScoreStyles(result.freshnessScore).fill}`}>
+                  <span className="text-5xl font-black leading-none">{result.freshnessScore}</span>
+                  <span className="text-[10px] font-black uppercase opacity-70">Freshness</span>
+                </div>
+
+                <h2 className="text-3xl font-black text-slate-800 lowercase first-letter:uppercase">{result.foodType}</h2>
+                <div className="inline-flex items-center gap-2 mt-2 px-4 py-1.5 bg-slate-50 border border-slate-100 rounded-full">
+                  <div className={`w-2 h-2 rounded-full ${getScoreStyles(result.freshnessScore).fill}`} />
+                  <span className="text-xs font-black text-slate-600 uppercase tracking-tighter">{result.qualityClass} Quality</span>
+                </div>
+                
+                <div className="grid grid-cols-2 gap-4 mt-10">
+                  <div className="p-5 bg-emerald-50 rounded-3xl border border-emerald-100 text-left">
+                    <Calendar className="w-5 h-5 text-emerald-600 mb-2" />
+                    <p className="text-[10px] font-black text-emerald-800/40 uppercase">Safe to Keep</p>
+                    <p className="font-black text-emerald-700 text-xl">~{result.estimatedShelfLifeDays} Days</p>
+                  </div>
+                  <div className="p-5 bg-indigo-50 rounded-3xl border border-indigo-100 text-left">
+                    <ChefHat className="w-5 h-5 text-indigo-600 mb-2" />
+                    <p className="text-[10px] font-black text-indigo-800/40 uppercase">Cooking Tip</p>
+                    <p className="font-bold text-indigo-700 text-sm leading-tight">{result.cookingRecommendation}</p>
+                  </div>
+                </div>
+             </div>
+
+             <div className="bg-white rounded-3xl p-6 shadow-md border border-slate-100 space-y-6">
+                <div>
+                  <h3 className="font-black flex items-center gap-2 text-slate-400 uppercase text-[10px] tracking-widest mb-4">
+                    <Info className="w-4 h-4"/> Key Observations
+                  </h3>
+                  <div className="space-y-2">
+                    {result.observations.map((obs, i) => (
+                      <div key={i} className="flex items-start gap-3 p-4 bg-slate-50 rounded-2xl border border-slate-100 text-sm font-bold text-slate-600">
+                        <ChevronRight className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
+                        {obs}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="pt-4 border-t border-slate-100">
+                  <h3 className="font-black flex items-center gap-2 text-slate-400 uppercase text-[10px] tracking-widest mb-3">
+                    <Thermometer className="w-4 h-4"/> Storage Optimization
+                  </h3>
+                  <p className="text-sm font-medium text-slate-600 leading-relaxed bg-amber-50 p-4 rounded-2xl border border-amber-100">
+                    {result.storageAdvice}
+                  </p>
+                </div>
+
+                {result.safetyWarning && (
+                  <div className="p-5 bg-rose-50 rounded-3xl border border-rose-100 flex gap-4 animate-pulse">
+                    <AlertTriangle className="w-8 h-8 text-rose-500 shrink-0" />
+                    <div>
+                      <h4 className="text-xs font-black text-rose-600 uppercase tracking-widest mb-1">Health Advisory</h4>
+                      <p className="text-rose-900 text-sm font-bold">{result.safetyWarning}</p>
+                    </div>
+                  </div>
+                )}
+             </div>
+
+             <button 
+                onClick={() => setView('dashboard')}
+                className="w-full py-5 bg-slate-900 text-white rounded-3xl font-black text-lg shadow-xl active:scale-95 transition-all"
+             >
+               Add to Pantry
+             </button>
+          </div>
+        )}
+
+        {error && (
+          <div className="p-6 bg-rose-50 border border-rose-200 text-rose-600 rounded-3xl text-center shadow-lg">
+            <XCircle className="w-10 h-10 mx-auto mb-2 opacity-50" />
+            <p className="font-bold">{error}</p>
+            <button onClick={() => { setError(null); setLoading(false); }} className="mt-4 px-6 py-2 bg-rose-600 text-white rounded-full text-xs font-black uppercase">Try Again</button>
+          </div>
+        )}
+      </main>
+
+      {/* Navigation Bar */}
+      <nav className="fixed bottom-0 left-0 right-0 bg-white/80 backdrop-blur-xl border-t border-slate-200 p-3 pb-8 flex justify-around items-center z-40 shadow-[0_-10px_40px_rgba(0,0,0,0.05)]">
+        <button 
+          onClick={() => setView('dashboard')}
+          className={`flex flex-col items-center gap-1.5 p-2 transition-all duration-300 ${view === 'dashboard' ? 'text-emerald-600 scale-110' : 'text-slate-400'}`}
+        >
+          <LayoutDashboard className={`w-6 h-6 ${view === 'dashboard' ? 'fill-emerald-50' : ''}`} />
+          <span className="text-[9px] font-black uppercase tracking-tighter">My Pantry</span>
+        </button>
+        
+        <button 
+          onClick={() => { setView('scanner'); setResult(null); setImage(null); }}
+          className="relative -mt-12"
+        >
+          <div className="w-20 h-20 bg-emerald-600 rounded-full flex items-center justify-center text-white shadow-[0_15px_30px_-5px_rgba(16,185,129,0.5)] border-8 border-slate-50 active:scale-90 transition-all hover:rotate-12">
+            <Camera className="w-9 h-9" />
+          </div>
+        </button>
+        
+        <button 
+          className="flex flex-col items-center gap-1.5 p-2 text-slate-400 opacity-50 cursor-not-allowed"
+        >
+          <History className="w-6 h-6" />
+          <span className="text-[9px] font-black uppercase tracking-tighter">Insights</span>
+        </button>
+      </nav>
+
+      <canvas ref={canvasRef} className="hidden" />
+    </div>
+  );
+};
+
+export default FoodFreshnessApp;
